@@ -528,7 +528,13 @@ jobs:
           wget -q https://services.gradle.org/distributions/gradle-4.9-bin.zip
           unzip -q gradle-4.9-bin.zip -d "$HOME"
       - name: Build
-        run: $HOME/gradle-4.9/bin/gradle setupCiWorkspace build --no-daemon
+        run: |
+          for v in 2859 2855 2847 2854; do
+            sed -i "s/14\.23\.5\.[0-9]*\"/14.23.5.$v\"/" build.gradle
+            grep 'version = "1.12' build.gradle
+            if $HOME/gradle-4.9/bin/gradle setupCiWorkspace build --no-daemon; then ok=1; break; fi
+          done
+          test "$ok" = 1
       - uses: actions/upload-artifact@v4
         with:
           name: roulette-mod
