@@ -1,0 +1,535 @@
+name: Build mod
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 8
+      - name: Create mod files
+        run: |
+          cat > 'build.gradle' <<'EOF_X'
+          buildscript {
+              repositories {
+                  mavenCentral()
+                  jcenter()
+                  maven { name = "forge"; url = "https://maven.minecraftforge.net" }
+              }
+              dependencies {
+                  classpath 'net.minecraftforge.gradle:ForgeGradle:2.3-SNAPSHOT'
+              }
+          }
+          apply plugin: 'net.minecraftforge.gradle.forge'
+
+          version = "1.0"
+          group = "com.example.roulette"
+          archivesBaseName = "roulette"
+
+          sourceCompatibility = targetCompatibility = '1.8'
+          compileJava {
+              sourceCompatibility = targetCompatibility = '1.8'
+          }
+          tasks.withType(JavaCompile) {
+              options.encoding = 'UTF-8'
+          }
+
+          minecraft {
+              version = "1.12.2-14.23.5.2860"
+              runDir = "run"
+              mappings = "stable_39"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              from(sourceSets.main.resources.srcDirs) {
+                  include 'mcmod.info'
+                  expand 'version': project.version
+              }
+              from(sourceSets.main.resources.srcDirs) {
+                  exclude 'mcmod.info'
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/BlockRoulette.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import net.minecraft.block.Block;
+          import net.minecraft.block.SoundType;
+          import net.minecraft.block.material.Material;
+          import net.minecraft.block.state.IBlockState;
+          import net.minecraft.creativetab.CreativeTabs;
+          import net.minecraft.entity.player.EntityPlayer;
+          import net.minecraft.entity.player.EntityPlayerMP;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.util.EnumFacing;
+          import net.minecraft.util.EnumHand;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.text.TextComponentString;
+          import net.minecraft.world.World;
+
+          public class BlockRoulette extends Block {
+              public BlockRoulette() {
+                  super(Material.IRON);
+                  setRegistryName(RouletteMod.MODID, "roulette_block");
+                  setUnlocalizedName("roulette_block");
+                  setHardness(3.0F);
+                  setResistance(10.0F);
+                  setSoundType(SoundType.METAL);
+                  setCreativeTab(CreativeTabs.DECORATIONS);
+              }
+
+              @Override
+              public boolean onBlockActivated(World world, BlockPos pos, IBlockState state, EntityPlayer player,
+                                              EnumHand hand, EnumFacing facing, float hitX, float hitY, float hitZ) {
+                  if (world.isRemote) return true;
+
+                  ItemStack held = player.getHeldItem(hand);
+                  if (held.isEmpty()) {
+                      player.sendStatusMessage(new TextComponentString("\u00A7eВозьмите в руку предмет для рулетки"), true);
+                      return true;
+                  }
+
+                  RoulettePool.Entry result = RoulettePool.roll(world.rand);
+                  ItemStack shown = result.stack.copy();
+
+                  if (!player.capabilities.isCreativeMode) {
+                      held.shrink(1);
+                  }
+
+                  ItemStack give = result.stack.copy();
+                  if (!player.inventory.addItemStackToInventory(give)) {
+                      player.dropItem(give, false);
+                  }
+
+                  if (player instanceof EntityPlayerMP) {
+                      RouletteMod.NET.sendTo(new MsgSpin(shown, result.tier.ordinal()), (EntityPlayerMP) player);
+                  }
+                  return true;
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/ClientHandler.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.item.ItemStack;
+
+          public class ClientHandler {
+              public static void open(final ItemStack stack, final int tier) {
+                  final Minecraft mc = Minecraft.getMinecraft();
+                  mc.addScheduledTask(new Runnable() {
+                      @Override
+                      public void run() {
+                          mc.displayGuiScreen(new GuiRoulette(stack, tier));
+                      }
+                  });
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/GuiRoulette.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import net.minecraft.client.audio.PositionedSoundRecord;
+          import net.minecraft.client.gui.GuiScreen;
+          import net.minecraft.client.gui.ScaledResolution;
+          import net.minecraft.client.renderer.RenderHelper;
+          import net.minecraft.init.SoundEvents;
+          import net.minecraft.item.ItemStack;
+          import net.minecraftforge.fml.relauncher.Side;
+          import net.minecraftforge.fml.relauncher.SideOnly;
+          import org.lwjgl.opengl.GL11;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Random;
+
+          @SideOnly(Side.CLIENT)
+          public class GuiRoulette extends GuiScreen {
+              private static final int CELL = 24;      // ширина ячейки
+              private static final int COUNT = 64;     // длина ленты
+              private static final int TARGET = 52;    // на какой ячейке остановимся
+              private static final int HALF = 6;       // ячеек слева от указателя в начале
+              private static final int DURATION = 130; // длительность прокрутки (тики)
+              private static final int HOLD = 80;      // сколько держать результат (тики)
+
+              private final List<ItemStack> strip = new ArrayList<ItemStack>();
+              private final List<RoulettePool.Tier> tiers = new ArrayList<RoulettePool.Tier>();
+              private final RoulettePool.Tier winTier;
+              private final float jitter;
+              private int ticks = 0;
+              private int lastIdx = -1;
+              private boolean finished = false;
+
+              public GuiRoulette(ItemStack result, int tierOrdinal) {
+                  Random rnd = new Random();
+                  winTier = RoulettePool.Tier.values()[tierOrdinal];
+                  for (int i = 0; i < COUNT; i++) {
+                      if (i == TARGET) {
+                          strip.add(result.copy());
+                          tiers.add(winTier);
+                      } else {
+                          RoulettePool.Entry e = RoulettePool.roll(rnd);
+                          strip.add(e.stack);
+                          tiers.add(e.tier);
+                      }
+                  }
+                  jitter = (rnd.nextFloat() - 0.5F) * (CELL - 8);
+              }
+
+              @Override
+              public boolean doesGuiPauseGame() {
+                  return false;
+              }
+
+              @Override
+              public void updateScreen() {
+                  ticks++;
+                  if (!finished && ticks >= DURATION) {
+                      finished = true;
+                      mc.getSoundHandler().playSound(PositionedSoundRecord.getMasterRecord(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0F));
+                  }
+                  if (ticks > DURATION + HOLD) {
+                      mc.displayGuiScreen(null);
+                  }
+              }
+
+              @Override
+              public void drawScreen(int mouseX, int mouseY, float pt) {
+                  drawDefaultBackground();
+
+                  float t = Math.min(1.0F, (ticks + pt) / DURATION);
+                  float ease = 1.0F - (float) Math.pow(1.0F - t, 4);
+                  float offset = ((TARGET - HALF) * CELL + jitter) * ease;
+
+                  int cx = width / 2;
+                  int cy = height / 2;
+                  int left = cx - 150;
+                  int right = cx + 150;
+
+                  drawCenteredString(fontRenderer, "\u00A76\u00A7lРУЛЕТКА", cx, cy - 48, 0xFFFFFF);
+                  drawRect(left - 3, cy - 27, right + 3, cy + 27, 0xDD101010);
+
+                  ScaledResolution sr = new ScaledResolution(mc);
+                  int f = sr.getScaleFactor();
+                  GL11.glEnable(GL11.GL_SCISSOR_TEST);
+                  GL11.glScissor(left * f, mc.displayHeight - (cy + 24) * f, (right - left) * f, 48 * f);
+
+                  for (int i = 0; i < COUNT; i++) {
+                      float center = cx + (i - HALF) * CELL - offset;
+                      float x0 = center - CELL / 2.0F;
+                      if (x0 > right || x0 + CELL < left) continue;
+
+                      int color = tiers.get(i).color;
+                      drawRect((int) x0 + 1, cy - 22, (int) x0 + CELL - 1, cy + 22, 0x66000000 | color);
+                      drawRect((int) x0 + 1, cy + 18, (int) x0 + CELL - 1, cy + 22, 0xFF000000 | color);
+
+                      RenderHelper.enableGUIStandardItemLighting();
+                      itemRender.renderItemAndEffectIntoGUI(strip.get(i), (int) center - 8, cy - 8);
+                      itemRender.renderItemOverlayIntoGUI(fontRenderer, strip.get(i), (int) center - 8, cy - 8, null);
+                      RenderHelper.disableStandardItemLighting();
+                  }
+                  GL11.glDisable(GL11.GL_SCISSOR_TEST);
+
+                  // указатель
+                  drawRect(cx - 1, cy - 27, cx + 1, cy + 27, 0xFFFF3030);
+
+                  // щелчки при проходе ячеек
+                  int idx = Math.round(HALF + offset / CELL);
+                  if (idx != lastIdx) {
+                      lastIdx = idx;
+                      if (ticks < DURATION) {
+                          mc.getSoundHandler().playSound(PositionedSoundRecord.getMasterRecord(SoundEvents.UI_BUTTON_CLICK, 1.4F));
+                      }
+                  }
+
+                  if (ticks >= DURATION) {
+                      ItemStack r = strip.get(TARGET);
+                      drawCenteredString(fontRenderer, r.getDisplayName() + " \u00D7" + r.getCount(), cx, cy + 36, winTier.color);
+                      drawCenteredString(fontRenderer, winTier.title, cx, cy + 48, winTier.color);
+                  }
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/MsgSpin.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import io.netty.buffer.ByteBuf;
+          import net.minecraft.item.ItemStack;
+          import net.minecraftforge.fml.common.network.ByteBufUtils;
+          import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
+          import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
+          import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
+
+          public class MsgSpin implements IMessage {
+              public ItemStack stack = ItemStack.EMPTY;
+              public int tier;
+
+              public MsgSpin() {}
+
+              public MsgSpin(ItemStack stack, int tier) {
+                  this.stack = stack;
+                  this.tier = tier;
+              }
+
+              @Override
+              public void fromBytes(ByteBuf buf) {
+                  stack = ByteBufUtils.readItemStack(buf);
+                  tier = buf.readInt();
+              }
+
+              @Override
+              public void toBytes(ByteBuf buf) {
+                  ByteBufUtils.writeItemStack(buf, stack);
+                  buf.writeInt(tier);
+              }
+
+              public static class Handler implements IMessageHandler<MsgSpin, IMessage> {
+                  @Override
+                  public IMessage onMessage(MsgSpin msg, MessageContext ctx) {
+                      ClientHandler.open(msg.stack, msg.tier);
+                      return null;
+                  }
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/RegistryHandler.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import net.minecraft.block.Block;
+          import net.minecraft.client.renderer.block.model.ModelResourceLocation;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemBlock;
+          import net.minecraftforge.client.event.ModelRegistryEvent;
+          import net.minecraftforge.client.model.ModelLoader;
+          import net.minecraftforge.event.RegistryEvent;
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+          import net.minecraftforge.fml.relauncher.Side;
+          import net.minecraftforge.fml.relauncher.SideOnly;
+
+          @Mod.EventBusSubscriber(modid = RouletteMod.MODID)
+          public class RegistryHandler {
+              public static final Block ROULETTE = new BlockRoulette();
+
+              @SubscribeEvent
+              public static void onBlocks(RegistryEvent.Register<Block> e) {
+                  e.getRegistry().register(ROULETTE);
+              }
+
+              @SubscribeEvent
+              public static void onItems(RegistryEvent.Register<Item> e) {
+                  e.getRegistry().register(new ItemBlock(ROULETTE).setRegistryName(ROULETTE.getRegistryName()));
+              }
+
+              @SideOnly(Side.CLIENT)
+              @SubscribeEvent
+              public static void onModels(ModelRegistryEvent e) {
+                  ModelLoader.setCustomModelResourceLocation(Item.getItemFromBlock(ROULETTE), 0,
+                          new ModelResourceLocation(ROULETTE.getRegistryName(), "inventory"));
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/RouletteMod.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
+          import net.minecraftforge.fml.common.network.NetworkRegistry;
+          import net.minecraftforge.fml.common.network.simpleimpl.SimpleNetworkWrapper;
+          import net.minecraftforge.fml.relauncher.Side;
+
+          @Mod(modid = RouletteMod.MODID, name = "Item Roulette", version = "1.0", acceptedMinecraftVersions = "[1.12.2]")
+          public class RouletteMod {
+              public static final String MODID = "roulette";
+              public static SimpleNetworkWrapper NET;
+
+              @Mod.EventHandler
+              public void preInit(FMLPreInitializationEvent e) {
+                  NET = NetworkRegistry.INSTANCE.newSimpleChannel(MODID);
+                  NET.registerMessage(MsgSpin.Handler.class, MsgSpin.class, 0, Side.CLIENT);
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/java/com/example/roulette'
+          cat > 'src/main/java/com/example/roulette/RoulettePool.java' <<'EOF_X'
+          package com.example.roulette;
+
+          import net.minecraft.init.Blocks;
+          import net.minecraft.init.Items;
+          import net.minecraft.item.ItemStack;
+
+          import java.util.ArrayList;
+          import java.util.EnumMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Random;
+
+          public class RoulettePool {
+
+              public enum Tier {
+                  COMMON("Обычный", 0xAAAAAA, 45),
+                  UNCOMMON("Необычный", 0x55FF55, 30),
+                  RARE("Редкий", 0x5599FF, 15),
+                  EPIC("Эпический", 0xCC44FF, 8),
+                  LEGENDARY("Легендарный", 0xFFAA00, 2);
+
+                  public final String title;
+                  public final int color;
+                  public final int weight;
+
+                  Tier(String title, int color, int weight) {
+                      this.title = title;
+                      this.color = color;
+                      this.weight = weight;
+                  }
+              }
+
+              public static class Entry {
+                  public final ItemStack stack;
+                  public final Tier tier;
+
+                  public Entry(ItemStack stack, Tier tier) {
+                      this.stack = stack;
+                      this.tier = tier;
+                  }
+              }
+
+              private static final Map<Tier, List<ItemStack>> POOL = new EnumMap<Tier, List<ItemStack>>(Tier.class);
+
+              private static synchronized void init() {
+                  if (!POOL.isEmpty()) return;
+                  for (Tier t : Tier.values()) POOL.put(t, new ArrayList<ItemStack>());
+
+                  // Обычные (45%)
+                  add(Tier.COMMON, new ItemStack(Blocks.COBBLESTONE, 8));
+                  add(Tier.COMMON, new ItemStack(Blocks.DIRT, 8));
+                  add(Tier.COMMON, new ItemStack(Blocks.GRAVEL, 8));
+                  add(Tier.COMMON, new ItemStack(Items.STICK, 4));
+                  add(Tier.COMMON, new ItemStack(Items.ROTTEN_FLESH, 2));
+                  add(Tier.COMMON, new ItemStack(Items.BONE, 2));
+                  add(Tier.COMMON, new ItemStack(Items.WHEAT_SEEDS, 4));
+                  add(Tier.COMMON, new ItemStack(Items.FLINT, 2));
+
+                  // Необычные (30%)
+                  add(Tier.UNCOMMON, new ItemStack(Items.COAL, 4));
+                  add(Tier.UNCOMMON, new ItemStack(Items.IRON_INGOT, 2));
+                  add(Tier.UNCOMMON, new ItemStack(Items.BREAD, 3));
+                  add(Tier.UNCOMMON, new ItemStack(Items.REDSTONE, 6));
+                  add(Tier.UNCOMMON, new ItemStack(Items.ARROW, 8));
+                  add(Tier.UNCOMMON, new ItemStack(Items.GUNPOWDER, 2));
+                  add(Tier.UNCOMMON, new ItemStack(Items.SLIME_BALL, 2));
+                  add(Tier.UNCOMMON, new ItemStack(Items.DYE, 4, 4)); // лазурит
+
+                  // Редкие (15%)
+                  add(Tier.RARE, new ItemStack(Items.IRON_INGOT, 8));
+                  add(Tier.RARE, new ItemStack(Items.GOLD_INGOT, 3));
+                  add(Tier.RARE, new ItemStack(Items.ENDER_PEARL, 2));
+                  add(Tier.RARE, new ItemStack(Items.BLAZE_ROD, 1));
+                  add(Tier.RARE, new ItemStack(Items.QUARTZ, 4));
+                  add(Tier.RARE, new ItemStack(Items.EXPERIENCE_BOTTLE, 4));
+                  add(Tier.RARE, new ItemStack(Items.GOLDEN_CARROT, 4));
+
+                  // Эпические (8%)
+                  add(Tier.EPIC, new ItemStack(Items.DIAMOND, 2));
+                  add(Tier.EPIC, new ItemStack(Items.EMERALD, 3));
+                  add(Tier.EPIC, new ItemStack(Items.GOLDEN_APPLE, 2));
+                  add(Tier.EPIC, new ItemStack(Blocks.OBSIDIAN, 4));
+
+                  // Легендарные (2%)
+                  add(Tier.LEGENDARY, new ItemStack(Items.NETHER_STAR, 1));
+                  add(Tier.LEGENDARY, new ItemStack(Items.TOTEM_OF_UNDYING, 1));
+                  add(Tier.LEGENDARY, new ItemStack(Items.GOLDEN_APPLE, 1, 1)); // зачарованное яблоко
+                  add(Tier.LEGENDARY, new ItemStack(Items.ELYTRA, 1));
+                  add(Tier.LEGENDARY, new ItemStack(Blocks.DIAMOND_BLOCK, 1));
+              }
+
+              private static void add(Tier t, ItemStack s) {
+                  POOL.get(t).add(s);
+              }
+
+              public static Entry roll(Random rnd) {
+                  init();
+                  int total = 0;
+                  for (Tier t : Tier.values()) total += t.weight;
+                  int r = rnd.nextInt(total);
+                  Tier pick = Tier.COMMON;
+                  for (Tier t : Tier.values()) {
+                      if (r < t.weight) {
+                          pick = t;
+                          break;
+                      }
+                      r -= t.weight;
+                  }
+                  List<ItemStack> list = POOL.get(pick);
+                  return new Entry(list.get(rnd.nextInt(list.size())).copy(), pick);
+              }
+          }
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/blockstates'
+          cat > 'src/main/resources/assets/roulette/blockstates/roulette_block.json' <<'EOF_X'
+          { "variants": { "normal": { "model": "roulette:roulette_block" } } }
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/lang'
+          cat > 'src/main/resources/assets/roulette/lang/en_us.lang' <<'EOF_X'
+          tile.roulette_block.name=Roulette
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/lang'
+          cat > 'src/main/resources/assets/roulette/lang/ru_ru.lang' <<'EOF_X'
+          tile.roulette_block.name=Рулетка
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/models/block'
+          cat > 'src/main/resources/assets/roulette/models/block/roulette_block.json' <<'EOF_X'
+          { "parent": "block/cube_all", "textures": { "all": "roulette:blocks/roulette_block" } }
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/models/item'
+          cat > 'src/main/resources/assets/roulette/models/item/roulette_block.json' <<'EOF_X'
+          { "parent": "roulette:block/roulette_block" }
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/recipes'
+          cat > 'src/main/resources/assets/roulette/recipes/roulette_block.json' <<'EOF_X'
+          {
+            "type": "minecraft:crafting_shaped",
+            "pattern": ["IGI", "GRG", "IGI"],
+            "key": {
+              "I": { "item": "minecraft:iron_ingot" },
+              "G": { "item": "minecraft:gold_ingot" },
+              "R": { "item": "minecraft:redstone" }
+            },
+            "result": { "item": "roulette:roulette_block" }
+          }
+          EOF_X
+          mkdir -p 'src/main/resources/assets/roulette/textures/blocks'
+          base64 -d > 'src/main/resources/assets/roulette/textures/blocks/roulette_block.png' <<'B64EOF'
+          iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAZ0lEQVR4nGPoSeH6TwlmABEPNiiQhVEM2CAhAcaioqJgTIhPfQPQFaI7F5s8TgNw+RmvAdhsFqnQAGNsLiFoAEwzuiEEw4CQAQTDgJAXCIYBuiHomolOB9g0k5QOCPGpbwBFmYkSDAAGExD5G2KqtgAAAABJRU5ErkJggg==
+          B64EOF
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/mcmod.info' <<'EOF_X'
+          [{
+            "modid": "roulette",
+            "name": "Item Roulette",
+            "description": "Block that turns an item into another one via a casino-style roulette.",
+            "version": "1.0",
+            "mcversion": "1.12.2"
+          }]
+          EOF_X
+      - name: Install Gradle 4.9
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-4.9-bin.zip
+          unzip -q gradle-4.9-bin.zip -d "$HOME"
+      - name: Build
+        run: $HOME/gradle-4.9/bin/gradle setupCiWorkspace build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roulette-mod
+          path: build/libs/roulette-1.0.jar
